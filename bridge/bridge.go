@@ -14,6 +14,7 @@ import "C"
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,11 +26,11 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/metacubex/mihomo/bridge/localapi"
 	"github.com/metacubex/mihomo/bridge/packetflow"
 	constant "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
-	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/log"
 	tun "github.com/metacubex/sing-tun"
 	"go.yaml.in/yaml/v3"
@@ -47,6 +48,7 @@ const (
 var runtime = struct {
 	sync.Mutex
 	tun        *packetflow.PacketFlowTun
+	api        *localapi.Client
 	restore    func()
 	running    bool
 	lastErr    string
@@ -125,6 +127,7 @@ func SwihomoCoreStart(
 		return failLocked(coreInvalidConfiguration, fmt.Errorf("mihomo did not create the packet-flow TUN listener"))
 	}
 
+	runtime.api = localapi.New()
 	runtime.running = true
 	runtime.lastErr = ""
 	runtime.resources = resources
@@ -180,7 +183,8 @@ func SwihomoCoreAPIRequest(
 	*responseLength = 0
 
 	runtime.Lock()
-	if !runtime.running {
+	api := runtime.api
+	if !runtime.running || api == nil {
 		code := failLocked(coreNotRunning, fmt.Errorf("mihomo core is not running"))
 		runtime.Unlock()
 		return code
@@ -193,7 +197,17 @@ func SwihomoCoreAPIRequest(
 		runtime.Unlock()
 		return code
 	}
-	status, responseBody := route.HandleLocalRequest(C.GoString(method), C.GoString(target), copyBytes(body, bodyLength))
+	status, responseBody, err := api.Request(C.GoString(method), C.GoString(target), copyBytes(body, bodyLength))
+	if err != nil {
+		runtime.Lock()
+		code := coreInvalidConfiguration
+		if errors.Is(err, localapi.ErrClosed) {
+			code = coreNotRunning
+		}
+		result := failLocked(code, err)
+		runtime.Unlock()
+		return result
+	}
 	if len(responseBody) > 0 {
 		*response = (*C.uint8_t)(C.CBytes(responseBody))
 		*responseLength = C.size_t(len(responseBody))
@@ -213,7 +227,8 @@ func SwihomoCoreAPIStreamOpen(
 	bodyLength C.size_t,
 ) C.int {
 	runtime.Lock()
-	if !runtime.running {
+	api := runtime.api
+	if !runtime.running || api == nil {
 		code := failLocked(coreNotRunning, fmt.Errorf("mihomo core is not running"))
 		runtime.Unlock()
 		return code
@@ -226,12 +241,16 @@ func SwihomoCoreAPIStreamOpen(
 		runtime.Unlock()
 		return code
 	}
-	id := route.HandleLocalStreamOpen(C.GoString(method), C.GoString(target), copyBytes(body, bodyLength))
-	if id == 0 {
+	id, err := api.StreamOpen(C.GoString(method), C.GoString(target), copyBytes(body, bodyLength))
+	if err != nil {
 		runtime.Lock()
-		code := failLocked(coreStreamFailure, fmt.Errorf("mihomo core is not running"))
+		code := coreStreamFailure
+		if errors.Is(err, localapi.ErrClosed) {
+			code = coreNotRunning
+		}
+		result := failLocked(code, err)
 		runtime.Unlock()
-		return code
+		return result
 	}
 	return C.int(id)
 }
@@ -253,7 +272,14 @@ func SwihomoCoreAPIStreamRead(
 	*data = nil
 	*dataLength = 0
 
-	chunk, eof := route.HandleLocalStreamRead(uint64(id), time.Duration(timeoutMs)*time.Millisecond)
+	runtime.Lock()
+	api := runtime.api
+	runtime.Unlock()
+	if api == nil {
+		return C.int(coreStreamFailure)
+	}
+
+	chunk, eof := api.StreamRead(uint64(id), time.Duration(timeoutMs)*time.Millisecond)
 	if len(chunk) > 0 {
 		*data = (*C.uint8_t)(C.CBytes(chunk))
 		*dataLength = C.size_t(len(chunk))
@@ -266,7 +292,12 @@ func SwihomoCoreAPIStreamRead(
 
 //export SwihomoCoreAPIStreamClose
 func SwihomoCoreAPIStreamClose(id C.int) {
-	route.HandleLocalStreamClose(uint64(id))
+	runtime.Lock()
+	api := runtime.api
+	runtime.Unlock()
+	if api != nil {
+		api.StreamClose(uint64(id))
+	}
 }
 
 //export SwihomoCoreStop
@@ -419,6 +450,10 @@ func SwihomoCoreFreeData(value *C.uint8_t) {
 func main() {}
 
 func stopLocked() {
+	if runtime.api != nil {
+		runtime.api.Close()
+		runtime.api = nil
+	}
 	if runtime.tun != nil || runtime.running {
 		executor.Shutdown()
 	}
